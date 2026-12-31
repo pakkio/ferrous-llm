@@ -33,7 +33,7 @@ Tested with `gemma-4-12B-it-QAT-Q4_0.gguf` on the same GTX 1080.
 
 ## 26B-A4B and 31B: not certified
 
-- **26B-A4B:** `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` loads and answers "The capital of France is" with "Paris", at about 2 tokens/s with `--ctx 1024`. Its scores have not been compared with llama.cpp.
+- **26B-A4B:** `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` loads and answers "The capital of France is" with "Paris", at about 2 tokens/s with `--ctx 1024`. Compared with llama.cpp on four prompts: the top next token matches on three, but on one the top two are swapped, and lower-ranked tokens and scores differ more than on E4B. The cause has not been investigated.
 - **31B:** CPU / NVMe offload for this layout is written and compiles, but has not been run on any model.
 
 ## Limits
@@ -78,4 +78,4 @@ Not implemented yet.
 | Compare E2B layer by layer with llama.cpp | Two of four greedy continuations drift; rounding is assumed, not proven |
 | Unit tests for the `gemma4` tokenizer and kernels | None yet |
 | Certify 31B on the real GGUF file | Never run |
-| Certify 26B-A4B against llama.cpp | Runs and answers, scores not yet compared |
+| Certify 26B-A4B against llama.cpp | Top token matches on 3 of 4 prompts; differences not explained |
