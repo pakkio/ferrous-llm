@@ -12,10 +12,12 @@ Reference: llama.cpp b13876. Build on GTX 1080: FERROUS_CUDA_ARCH=sm_61.
 - [x] Verify: next-token logits close to llama.cpp (2 of 4 long greedy continuations diverge partway); prompt > 512 tokens; existing tests pass
 - [x] Docs (PROJECT_STATE.md, README)
 
-Out of scope: vision/audio, 26B MoE, 12B/31B (untested).
+Out of scope: vision/audio, 26B MoE, 31B (untested).
 
 
 ## Review
 - Gemma 4 E2B runs; tokenizer and logits checked against llama.cpp b13876 (CPU). `cargo test --release` 20/20.
 - One test changed: the gqa head_dim guard probe moved from 320 to 544 (limit is now 512).
-- Not covered: E4B, 12B/26B/31B, CPU/NVMe tiers, vision/audio. No unit test for the gemma4 tokenizer or kernels yet.
+- Not covered: E4B, 26B/31B, CPU/NVMe tiers, vision/audio. No unit test for the gemma4 tokenizer or kernels yet.
+
+- [x] 12B layout (optional per-layer embeddings, missing attn_v); 30-token chat output identical to llama.cpp

@@ -115,20 +115,29 @@ pub struct GpuWeight {
     pub cols: usize, // K (in_features)
 }
 
-struct Gemma4Layer {
+struct Gemma4PleLayer {
     inp_gate: GpuWeight,
     proj: GpuWeight,
     post_norm: GpuBuf,
+}
+
+struct Gemma4Layer {
+    ple: Option<Gemma4PleLayer>,
     out_scale: f32,
 }
 
-struct Gemma4Gpu {
+/// Per-layer input embeddings (E2B / E4B only).
+struct Gemma4Ple {
     proj_w: GpuWeight,
     proj_norm: GpuBuf,
     embd: TensorInfo,
     raw: GpuBuf,
     ple: GpuBuf, // [B, n_layers * ple_dim] projected per-layer inputs
     h_raw: PinnedBuf,
+}
+
+struct Gemma4Gpu {
+    ple: Option<Gemma4Ple>,
     ones: GpuBuf,
     dummy_kv: GpuBuf,
     layers: Vec<Gemma4Layer>,
@@ -778,14 +787,14 @@ impl LlmModel {
 
         let gemma4 = if arch == ModelArch::Gemma4 {
             if n_experts > 0 {
-                return Err("Gemma 4 MoE variants are not supported yet (only dense E2B/E4B-style models)".into());
+                return Err("Gemma 4 MoE variants are not supported yet (only dense models)".into());
             }
             let pattern = gguf
                 .get_bool_arr(&format!("{pfx}.attention.sliding_window_pattern"))
                 .ok_or("gemma4: missing attention.sliding_window_pattern array")?;
             let shared = gguf.get_u32(&format!("{pfx}.attention.shared_kv_layers")).unwrap_or(0) as usize;
             let ple_dim = gguf.get_u32(&format!("{pfx}.embedding_length_per_layer_input")).unwrap_or(0) as usize;
-            if pattern.len() != n_layers || shared >= n_layers || ple_dim == 0 || ple_dim % 32 != 0 {
+            if pattern.len() != n_layers || shared >= n_layers || ple_dim % 32 != 0 {
                 return Err(format!(
                     "gemma4: unsupported layout (pattern len {}, shared_kv_layers {shared}, per-layer embedding {ple_dim})",
                     pattern.len()
@@ -944,23 +953,29 @@ impl LlmModel {
 
         let g4_gpu = match cfg.gemma4 {
             Some(ref g4) => {
-                let proj_w = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, "per_layer_model_proj.weight")?;
-                let proj_norm = upload_f32_tensor(&cuda, &gguf, "per_layer_proj_norm.weight")?;
-                let embd = gguf.tensor("per_layer_token_embd.weight")?.clone();
-                let width = cfg.n_layers * g4.ple_dim;
-                if proj_w.rows != width || proj_w.cols != cfg.dim || embd.dims.first().copied() != Some(width as u64) {
-                    return Err("gemma4: per-layer embedding tensor shapes do not match the metadata".into());
-                }
-                let max_batch = opts.max_batch.max(1);
-                let ones = GpuBuf::from_f32(&cuda, &vec![1.0f32; cfg.head_dim])?;
+                let ple = if g4.ple_dim > 0 {
+                    let proj_w = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, "per_layer_model_proj.weight")?;
+                    let proj_norm = upload_f32_tensor(&cuda, &gguf, "per_layer_proj_norm.weight")?;
+                    let embd = gguf.tensor("per_layer_token_embd.weight")?.clone();
+                    let width = cfg.n_layers * g4.ple_dim;
+                    if proj_w.rows != width || proj_w.cols != cfg.dim || embd.dims.first().copied() != Some(width as u64) {
+                        return Err("gemma4: per-layer embedding tensor shapes do not match the metadata".into());
+                    }
+                    let max_batch = opts.max_batch.max(1);
+                    Some(Gemma4Ple {
+                        proj_w,
+                        proj_norm,
+                        embd,
+                        raw: GpuBuf::alloc(&cuda, max_batch * width * 4)?,
+                        ple: GpuBuf::alloc(&cuda, max_batch * width * 4)?,
+                        h_raw: PinnedBuf::alloc(&cuda, max_batch * width * 4)?,
+                    })
+                } else {
+                    None
+                };
                 Some(Gemma4Gpu {
-                    proj_w,
-                    proj_norm,
-                    embd,
-                    raw: GpuBuf::alloc(&cuda, max_batch * width * 4)?,
-                    ple: GpuBuf::alloc(&cuda, max_batch * width * 4)?,
-                    h_raw: PinnedBuf::alloc(&cuda, max_batch * width * 4)?,
-                    ones,
+                    ple,
+                    ones: GpuBuf::from_f32(&cuda, &vec![1.0f32; cfg.head_dim])?,
                     // Shared-KV layers still run the fused Q/K kernel; its K/V writes land here.
                     dummy_kv: GpuBuf::alloc(&cuda, cfg.max_seq_len * cfg.head_dim * 2)?,
                     layers: Vec::with_capacity(cfg.n_layers),
@@ -1304,7 +1319,12 @@ impl LlmModel {
                     let (k, v) = if layer_kv_source(&cfg, l) == l {
                         (
                             Some(upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_k.weight"))?),
-                            Some(upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_v.weight"))?),
+                            // Gemma 4 full-attention layers may omit attn_v: V is then the raw K projection.
+                            if cfg.gemma4.is_some() && !gguf.has_tensor(&format!("blk.{l}.attn_v.weight")) {
+                                None
+                            } else {
+                                Some(upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_v.weight"))?)
+                            },
                         )
                     } else {
                         (None, None)
@@ -1431,12 +1451,18 @@ impl LlmModel {
                 }
 
                 if let Some(g4) = g4_gpu.as_mut() {
-                    let inp_gate = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.inp_gate.weight"))?;
-                    let proj = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.proj.weight"))?;
-                    let post_norm = upload_f32_tensor(&cuda, &gguf, &format!("blk.{l}.post_norm.weight"))?;
+                    let ple = if g4.ple.is_some() {
+                        Some(Gemma4PleLayer {
+                            inp_gate: upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.inp_gate.weight"))?,
+                            proj: upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.proj.weight"))?,
+                            post_norm: upload_f32_tensor(&cuda, &gguf, &format!("blk.{l}.post_norm.weight"))?,
+                        })
+                    } else {
+                        None
+                    };
                     let scale_name = format!("blk.{l}.layer_output_scale.weight");
                     let out_scale = if gguf.has_tensor(&scale_name) { read_f32_vec(&gguf, &scale_name)?[0] } else { 1.0 };
-                    g4.layers.push(Gemma4Layer { inp_gate, proj, post_norm, out_scale });
+                    g4.layers.push(Gemma4Layer { ple, out_scale });
                 }
 
                 let is_sliding_window = layer_is_swa(&cfg, l);
@@ -2302,7 +2328,7 @@ impl LlmModel {
         } else {
             let aq = g.attn_q.as_ref().unwrap();
             let ak = g.attn_k.as_ref().unwrap();
-            let av = g.attn_v.as_ref().unwrap();
+            let av = g.attn_v.as_ref().unwrap_or(ak);
 
             if aq.ty.uses_q8_1_gpu() && ak.ty.uses_q8_1_gpu() && av.ty.uses_q8_1_gpu() {
                 self.kernels.rms_norm_and_q8_1(&self.cuda, self.scratch.x.ptr, g.attn_norm.ptr, 0, self.scratch.x_q8.ptr, dim as i32, eps, b_i32, stream)?;
@@ -2480,7 +2506,7 @@ impl LlmModel {
 
     /// Gemma 4: project the per-layer embeddings for this batch (runs after the token embedding is in `x`).
     fn launch_gemma4_ple_proj(&self, b_cnt: usize) -> Result<(), String> {
-        let Some(ref g4) = self.gemma4 else { return Ok(()) };
+        let Some(g4) = self.gemma4.as_ref().and_then(|g| g.ple.as_ref()) else { return Ok(()) };
         let dim = self.cfg.dim;
         let stream = self.cuda.compute_stream;
         let ple_dim = self.cfg.gemma4.as_ref().unwrap().ple_dim;
@@ -2498,20 +2524,23 @@ impl LlmModel {
         let b_i32 = b_cnt as i32;
         let stream = self.cuda.compute_stream;
         let ple_dim = self.cfg.gemma4.as_ref().unwrap().ple_dim;
-        let ly = &g4.layers[l];
+        let out_scale = g4.layers[l].out_scale;
+        let (Some(ple), Some(ly)) = (g4.ple.as_ref(), g4.layers[l].ple.as_ref()) else {
+            return self.kernels.vec_scale(&self.cuda, self.scratch.x.ptr, out_scale, (b_cnt * dim) as i32, stream);
+        };
         self.kernels.gemv(&self.cuda, ly.inp_gate.ty, ly.inp_gate.buf.ptr, self.scratch.x.ptr, 0, self.scratch.gate.ptr, 0, ple_dim as i32, dim as i32, b_i32, false, stream)?;
-        self.kernels.gemma4_ple_gate(&self.cuda, self.scratch.gate.ptr, g4.ple.ptr, l as i32, self.cfg.n_layers as i32, ple_dim as i32, b_i32, stream)?;
+        self.kernels.gemma4_ple_gate(&self.cuda, self.scratch.gate.ptr, ple.ple.ptr, l as i32, self.cfg.n_layers as i32, ple_dim as i32, b_i32, stream)?;
         self.kernels.gemv(&self.cuda, ly.proj.ty, ly.proj.buf.ptr, self.scratch.gate.ptr, 0, self.scratch.xb.ptr, 0, dim as i32, ple_dim as i32, b_i32, false, stream)?;
         self.kernels.rms_norm(&self.cuda, self.scratch.xb.ptr, ly.post_norm.ptr, self.scratch.xb2.ptr, dim as i32, eps, b_i32, stream)?;
         self.kernels.vec_add(&self.cuda, self.scratch.x.ptr, self.scratch.xb2.ptr, (b_cnt * dim) as i32, stream)?;
-        self.kernels.vec_scale(&self.cuda, self.scratch.x.ptr, ly.out_scale, (b_cnt * dim) as i32, stream)
+        self.kernels.vec_scale(&self.cuda, self.scratch.x.ptr, out_scale, (b_cnt * dim) as i32, stream)
     }
 
     /// Gemma 4: dequantize this batch's per-layer embedding rows and upload them (outside any graph).
     fn upload_gemma4_rows(&mut self, tokens: &[u32]) -> Result<(), String> {
         let stream = self.cuda.compute_stream;
         let vocab = self.cfg.vocab_size;
-        let Some(ref mut g4) = self.gemma4 else { return Ok(()) };
+        let Some(g4) = self.gemma4.as_mut().and_then(|g| g.ple.as_mut()) else { return Ok(()) };
         let width = g4.proj_w.rows;
         let row_bytes = g4.embd.ggml_type.row_bytes(width);
         let raw = self.gguf.tensor_bytes(&g4.embd);

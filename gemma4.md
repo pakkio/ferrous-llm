@@ -1,4 +1,4 @@
-# Gemma 4 E2B support
+# Gemma 4 E2B and 12B support
 
 Tested with `gemma-4-E2B-it-Q4_K_M.gguf` on a GTX 1080 (`FERROUS_CUDA_ARCH=sm_61`): about 80 tokens/s decode, about 1.5 GB of VRAM.
 
@@ -16,9 +16,20 @@ Tested with `gemma-4-E2B-it-Q4_K_M.gguf` on a GTX 1080 (`FERROUS_CUDA_ARCH=sm_61
 - **Chat:** a two-turn conversation remembered the name from the first turn.
 - **Tests:** all 20 existing tests pass. The head-width guard test now probes 544, because 320 is now allowed.
 
+## 12B
+
+Tested with `gemma-4-12B-it-QAT-Q4_0.gguf` on the same GTX 1080.
+
+- **Layout:** no shared KV, no per-layer embeddings, and full-attention layers have no `attn_v` (the K projection is used as V).
+- **Against llama.cpp:** a 30-token greedy chat answer is identical. The raw prompt `The capital of France is` gives `0111111111` in both.
+- **Memory:** all 48 layers must be in VRAM, about 6.7 GiB at `--ctx 256`. At `--ctx 1024` it needed `--vram-mb 7100` (about 7.0 GiB).
+- **Speed:** load takes 1.5 to 2 minutes; decode is about 4 tokens/s at `--ctx 256` and 2 tokens/s at `--ctx 1024`.
+- **Not tested:** prompts longer than the 1024-token sliding window, multi-turn chat.
+- **Chat template:** the official template adds an empty thought block to the prompt; ferrous-llm does not, and the model wrote it into its answer.
+
 ## Limits
 
-- Only the E2B layout is supported. The 12B layout is rejected with an error, E4B is untested, 26B and 31B are not supported.
+- E2B and 12B layouts are supported. E4B is untested, 31B is unverified, 26B MoE is not supported.
 - The whole model has to fit in VRAM. No CPU or NVMe offload, no vision or audio.
 - No unit tests yet for the new tokenizer or kernels.
 
@@ -41,6 +52,7 @@ The changes identified before implementation, with their current status.
 | Per-layer FFN widths | Done |
 | CPU / NVMe dense offload path | Pending (full-VRAM only for now) |
 | E4B verification | Pending |
-| 12B / 31B layouts (no shared KV or per-layer embeddings) | Pending |
+| 12B layout (no shared KV or per-layer embeddings, no `attn_v` on full-attention layers) | Done |
+| 31B verification | Pending |
 | 26B-A4B MoE: parallel MLP and MoE, router changes, GELU experts, fused gate/up, shadow prefetch off | Pending |
 | Vision and audio | Out of scope |
