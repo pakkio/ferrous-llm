@@ -1,3 +1,4 @@
+use std::cmp::Reverse;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 use crate::gguf::{GgufFile, GgufValue};
@@ -819,7 +820,7 @@ impl Tokenizer {
         let add_space_prefix = gguf.get_bool("tokenizer.ggml.add_space_prefix").unwrap_or(is_spm);
 
         let mut byte_tokens = [unk_id; 256];
-        if is_spm {
+        if is_spm || tok_model == "gemma4" {
             for (i, tok) in vocab.iter().enumerate() {
                 let tt = token_types.get(i).copied().unwrap_or(1);
                 if (tt == 6 || (tok.len() == 6 && tok.starts_with("<0x") && tok.ends_with('>')))
@@ -894,7 +895,7 @@ impl Tokenizer {
         // Match llama.cpp defaults when tokenizer.ggml.add_bos_token is omitted:
         let default_add_bos = is_spm
             || matches!(pre_name.as_str(), "lfm2" | "llama3" | "llama-bpe" | "llama-v3")
-            || matches!(arch.as_str(), "lfm2moe" | "lfm2" | "gemma2" | "gemma3");
+            || matches!(arch.as_str(), "lfm2moe" | "lfm2" | "gemma2" | "gemma3" | "gemma4");
         let add_bos = gguf.get_bool("tokenizer.ggml.add_bos_token").unwrap_or(default_add_bos);
 
         let mut eot_ids = vec![eos_id];
@@ -905,6 +906,8 @@ impl Tokenizer {
             "<|return|>",
             "<|end|>",
             "<end_of_turn>",
+            "<turn|>",
+            "<|tool_response>",
             "<eos>",
             "<｜end▁of▁sentence｜>",
             "</s>",
@@ -996,6 +999,20 @@ impl Tokenizer {
                 } else {
                     format!("{sys_block}<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
                 }
+            }
+            "gemma4" => {
+                // Official template: thinking is off unless enable_thinking; the system turn is only
+                // emitted for a system message or the <|think|> marker.
+                let think_on = think == Some(true);
+                let sys_block = if think_on || sys_opt.is_some() {
+                    let marker = if think_on { "<|think|>\n" } else { "" };
+                    let sys = sys_opt.map_or("", str::trim);
+                    format!("<|turn>system\n{marker}{sys}<turn|>\n")
+                } else {
+                    String::new()
+                };
+                let user = user_prompt.trim();
+                format!("<bos>{sys_block}<|turn>user\n{user}<turn|>\n<|turn>model\n")
             }
             "gemma2" | "gemma3" => {
                 let first_prefix = match sys_opt {
@@ -1089,6 +1106,10 @@ impl Tokenizer {
                 } else {
                     format!("<|im_end|>\n<|im_start|>user\n{user_prompt}<|im_end|>\n<|im_start|>assistant\n")
                 }
+            }
+            "gemma4" => {
+                let user = user_prompt.trim();
+                format!("<turn|>\n<|turn>user\n{user}<turn|>\n<|turn>model\n")
             }
             "gemma2" | "gemma3" => {
                 format!("<end_of_turn>\n<start_of_turn>user\n{user_prompt}<end_of_turn>\n<start_of_turn>model\n")
@@ -1300,8 +1321,70 @@ impl Tokenizer {
         }
     }
 
+    /// Gemma 4 (llama.cpp "gemma4" pre-tokenizer): spaces become U+2581, only newline runs split
+    /// words, and BPE merges by rank over UTF-8 characters.
+    fn gemma4_encode_segment(&self, seg: &str, out: &mut Vec<u32>) {
+        let escaped = seg.replace(' ', "\u{2581}");
+        let mut rest = escaped.as_str();
+        while !rest.is_empty() {
+            let newline_run = rest.starts_with('\n');
+            let end = rest.find(|c: char| (c == '\n') != newline_run).unwrap_or(rest.len());
+            let (word, tail) = rest.split_at(end);
+            rest = tail;
+            match self.token_to_id.get(word) {
+                Some(&id) if newline_run => out.push(id),
+                _ => self.gemma4_bpe_word(word, out),
+            }
+        }
+    }
+
+    fn gemma4_bpe_word(&self, word: &str, out: &mut Vec<u32>) {
+        let mut spans: Vec<(usize, usize)> = word.char_indices().map(|(i, c)| (i, i + c.len_utf8())).collect();
+        let n = spans.len();
+        let mut prev: Vec<usize> = (0..n).map(|i| i.wrapping_sub(1)).collect();
+        let mut next: Vec<usize> = (1..=n).collect();
+        // Entries are (rank, left start, left, right end); stale ones are skipped on pop.
+        let mut queue = BinaryHeap::new();
+        let push = |queue: &mut BinaryHeap<Reverse<(usize, usize, usize, usize)>>, spans: &[(usize, usize)], l: usize, r: usize| {
+            let key = (word[spans[l].0..spans[l].1].to_string(), word[spans[r].0..spans[r].1].to_string());
+            if let Some(&rank) = self.merges.get(&key) {
+                queue.push(Reverse((rank, spans[l].0, l, spans[r].1)));
+            }
+        };
+        for i in 1..n {
+            push(&mut queue, &spans, i - 1, i);
+        }
+        while let Some(Reverse((_, _, l, end))) = queue.pop() {
+            let r = next[l];
+            if spans[l].1 == spans[l].0 || r >= n || spans[r].1 != end {
+                continue;
+            }
+            spans[l].1 = end;
+            spans[r] = (end, end);
+            next[l] = next[r];
+            if next[l] < n {
+                prev[next[l]] = l;
+                push(&mut queue, &spans, l, next[l]);
+            }
+            if prev[l] < n {
+                push(&mut queue, &spans, prev[l], l);
+            }
+        }
+        let mut cur = 0;
+        while cur < n {
+            let sym = &word[spans[cur].0..spans[cur].1];
+            match self.token_to_id.get(sym) {
+                Some(&id) => out.push(id),
+                None => out.extend(sym.bytes().map(|b| self.byte_tokens[b as usize])),
+            }
+            cur = next[cur];
+        }
+    }
+
     fn encode_plain_segment(&self, seg: &str, is_first_plain: bool, out: &mut Vec<u32>) {
-        if self.is_spm {
+        if self.arch == "gemma4" {
+            self.gemma4_encode_segment(seg, out);
+        } else if self.is_spm {
             self.spm_encode_segment(seg, self.add_space_prefix && is_first_plain, out);
         } else {
             for chunk in pretokenize_with_kind(seg, self.pre_kind) {
@@ -1366,7 +1449,7 @@ impl Tokenizer {
             return Vec::new();
         }
         let s = &self.vocab[idx];
-        if self.is_spm {
+        if self.is_spm || self.arch == "gemma4" {
             let tt = self.token_types.get(idx).copied().unwrap_or(1);
             if tt == 3 {
                 // CONTROL token (<bos>, <eos>, <start_of_turn>, <end_of_turn>, etc.)

@@ -141,6 +141,8 @@ pub struct GpuKernels {
     pub fn_vec_add: CuFunction,
     pub fn_vec_axpy: CuFunction,
     pub fn_vec_zero: CuFunction,
+    pub fn_gemma4_ple_prep: CuFunction,
+    pub fn_gemma4_ple_gate: CuFunction,
     pub fn_vec_scale: CuFunction,
     pub fn_geglu: CuFunction,
     pub fn_logit_softcap: CuFunction,
@@ -286,6 +288,8 @@ impl GpuKernels {
             fn_vec_add: ctx.get_fn(mod_ops, "vec_add_inplace")?,
             fn_vec_axpy: ctx.get_fn(mod_ops, "vec_axpy_inplace")?,
             fn_vec_zero: ctx.get_fn(mod_ops, "vec_zero")?,
+    fn_gemma4_ple_prep: ctx.get_fn(mod_ops, "gemma4_ple_prep")?,
+            fn_gemma4_ple_gate: ctx.get_fn(mod_ops, "gemma4_ple_gate")?,
             fn_vec_scale: ctx.get_fn(mod_ops, "vec_scale_inplace")?,
             fn_geglu: ctx.get_fn(mod_ops, "geglu_inplace")?,
             fn_logit_softcap: ctx.get_fn(mod_ops, "logit_softcap_inplace")?,
@@ -1327,6 +1331,33 @@ impl GpuKernels {
         )
     }
 
+    /// Gemma 4: normalise projected per-layer inputs and add the scaled per-layer token embedding.
+    pub fn gemma4_ple_prep(&self, ctx: &CudaContext, ple: CuDevicePtr, raw: CuDevicePtr, proj_norm_w: CuDevicePtr, n_layers: i32, ple_dim: i32, eps: f32, batch: i32, stream: CuStream) -> Result<(), String> {
+        let (mut p_ple, mut p_raw, mut p_w, mut p_l, mut p_d, mut p_eps) = (ple, raw, proj_norm_w, n_layers, ple_dim, eps);
+        let mut args: [*mut c_void; 6] = [
+            &mut p_ple as *mut _ as *mut c_void,
+            &mut p_raw as *mut _ as *mut c_void,
+            &mut p_w as *mut _ as *mut c_void,
+            &mut p_l as *mut _ as *mut c_void,
+            &mut p_d as *mut _ as *mut c_void,
+            &mut p_eps as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_gemma4_ple_prep, (n_layers as u32, batch as u32, 1), (ple_dim as u32, 1, 1), 0, stream, &mut args)
+    }
+
+    /// Gemma 4: gelu(gate) * per-layer input of `layer`.
+    pub fn gemma4_ple_gate(&self, ctx: &CudaContext, gate: CuDevicePtr, ple: CuDevicePtr, layer: i32, n_layers: i32, ple_dim: i32, batch: i32, stream: CuStream) -> Result<(), String> {
+        let (mut p_g, mut p_ple, mut p_l, mut p_n, mut p_d) = (gate, ple, layer, n_layers, ple_dim);
+        let mut args: [*mut c_void; 5] = [
+            &mut p_g as *mut _ as *mut c_void,
+            &mut p_ple as *mut _ as *mut c_void,
+            &mut p_l as *mut _ as *mut c_void,
+            &mut p_n as *mut _ as *mut c_void,
+            &mut p_d as *mut _ as *mut c_void,
+        ];
+        ctx.launch(self.fn_gemma4_ple_gate, (batch as u32, 1, 1), (ple_dim as u32, 1, 1), 0, stream, &mut args)
+    }
+
     pub fn vec_scale(
         &self,
         ctx: &CudaContext,
@@ -1533,9 +1564,9 @@ impl GpuKernels {
         batch: i32,
         stream: CuStream,
     ) -> Result<(), String> {
-        if head_dim <= 0 || head_dim > 256 || n_q_heads <= 0 || n_kv_heads <= 0 || batch <= 0 {
+        if head_dim <= 0 || head_dim > 512 || n_q_heads <= 0 || n_kv_heads <= 0 || batch <= 0 {
             return Err(format!(
-                "gqa_attention_f16 unsupported dims: head_dim={head_dim} (max 256), n_q={n_q_heads}, n_kv={n_kv_heads}, batch={batch}"
+                "gqa_attention_f16 unsupported dims: head_dim={head_dim} (max 512), n_q={n_q_heads}, n_kv={n_kv_heads}, batch={batch}"
             ));
         }
         if out_q8 != 0 && (head_dim & 31) != 0 {
@@ -1652,9 +1683,9 @@ impl GpuKernels {
         stream: CuStream,
     ) -> Result<(), String> {
         // n_q_heads == 0 is valid: the Qwen4 MTP catch-up only updates the K/V cache.
-        if head_dim <= 0 || head_dim > 256 || rope_dim < 0 || rope_dim > head_dim || n_q_heads < 0 || n_kv_heads <= 0 || batch <= 0 {
+        if head_dim <= 0 || head_dim > 512 || rope_dim < 0 || rope_dim > head_dim || n_q_heads < 0 || n_kv_heads <= 0 || batch <= 0 {
             return Err(format!(
-                "qk_norm_rope_kv_update_f16 unsupported dims: head_dim={head_dim} (max 256), rope_dim={rope_dim}, n_q={n_q_heads}, n_kv={n_kv_heads}, batch={batch}"
+                "qk_norm_rope_kv_update_f16 unsupported dims: head_dim={head_dim} (max 512), rope_dim={rope_dim}, n_q={n_q_heads}, n_kv={n_kv_heads}, batch={batch}"
             ));
         }
         let mut p_q = q;

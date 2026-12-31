@@ -745,6 +745,7 @@ fn test_cpu_vs_gpu_rope_and_f16c_gqa_parity() {
             sliding_window: 0,
             shortconv_l_cache: 0,
             kv_heads_per_layer: vec![n_kv],
+            gemma4: None,
         };
 
         let qs: Vec<f32> = (0..seq_len * n_heads * hd).map(|_| pseudo_rng(&mut seed)).collect();
@@ -2447,6 +2448,7 @@ fn test_gemma2_gemma3_and_phi4_cuda_primitives() {
             embed_scale: 1.0, is_geglu: true, has_post_norms: true,
             n_experts: 0, n_experts_used: 0, leading_dense_blocks: 0, expert_gating_func: 1,
             sliding_window: 512, shortconv_l_cache: 0, kv_heads_per_layer: vec![1; 6],
+ gemma4: None,
         };
         let mut cpu_q = q_pre.clone();
         crate::model::cpu_apply_rope_head_ex(&mut cpu_q, pos, &cfg, freq_base, freq_scale, None);
@@ -2785,7 +2787,7 @@ fn test_corrupted_truncated_unsupported_and_mmproj_gguf_rejection() {
 
     // 9. CUDA launch bounds guards (reject shared-memory/register overflows & zero-grid launches cleanly!)
     assert!(kernels.quantize_q8_1(&cuda, 0, 0, 16, 1, cuda.compute_stream).is_err());
-    assert!(kernels.gqa_attention_f16(&cuda, 0, 0, 0, 0, 0, 0, 0, 1, 1, 320, 0, 0, 0, 1.0, 1, cuda.compute_stream).is_err());
+    assert!(kernels.gqa_attention_f16(&cuda, 0, 0, 0, 0, 0, 0, 0, 1, 1, 544, 0, 0, 0, 1.0, 1, cuda.compute_stream).is_err());
     assert!(kernels.mla_attention_f16(&cuda, 0, 0, 0, 0, 1, 1, 700, 128, 700, 128, 0, 1, 1.0, false, cuda.compute_stream).is_err());
 
     // 10. RamExpertCache::try_alloc_slot_lfu returns None when all slots are protected (never clobbers slot 0!)

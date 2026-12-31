@@ -455,7 +455,7 @@ extern "C" __global__ void vec_add_if_flag(
 // ============================================================================
 // 11. FUSED Q-Norm + K-Norm + (Partial) RoPE + FP16 KV-Cache Update (1 Launch vs 4-5!)
 // Collapses 4-5 per-layer attention grid barriers into 1 single kernel!
-// Supports head_dim = 64, 128, 256 and partial rotary `rope_dim <= head_dim` (Qwen4!).
+// Supports head_dim = 64, 128, 256, 512 and partial rotary `rope_dim <= head_dim` (Qwen4!).
 // Grid: (n_q_heads + n_kv_heads, B, 1), Block: (head_dim, 1, 1)
 // ============================================================================
 extern "C" __global__ void qk_norm_rope_kv_update_f16(
@@ -498,13 +498,13 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
         : (k + ((size_t)b * n_kv_heads + kh) * head_dim);
     const float* norm_w = is_q ? q_norm_w : k_norm_w;
 
-    __shared__ float s_v[256];
+    __shared__ float s_v[512];
     float val = vec[d];
 
     // 1. Optional per-head RMSNorm (in-register + shared reduce)
     if (norm_w != nullptr) {
         float ss = warp_reduce_sum(val * val);
-        __shared__ float s_sum[8];
+        __shared__ float s_sum[16];
         if ((d & 31) == 0) s_sum[d >> 5] = ss;
         __syncthreads();
         if (d == 0) {
@@ -578,4 +578,52 @@ extern "C" __global__ void qk_norm_rope_kv_update_f16(
         k_cache[dst_idx] = __float2half(out_val);
         v_cache[dst_idx] = __float2half(v[v_src]);
     }
+}
+
+// ============================================================================
+// Gemma 4 Per-Layer Embeddings (PLE)
+// ============================================================================
+// `ple` [B, n_layers * ple_dim] holds per_layer_model_proj(x_emb) on entry.
+// Each ple_dim chunk is RMS-normalised, scaled by proj_norm / sqrt(2) and added to
+// the token's per-layer embedding row (`raw`, scaled by sqrt(ple_dim / 2)).
+// Grid: (n_layers, B, 1), Block: (ple_dim, 1, 1), ple_dim = 256
+extern "C" __global__ void gemma4_ple_prep(
+    float* __restrict__ ple,
+    const float* __restrict__ raw,
+    const float* __restrict__ proj_norm_w,
+    int n_layers,
+    int ple_dim,
+    float eps
+) {
+    int i = threadIdx.x;
+    size_t idx = ((size_t)blockIdx.y * n_layers + blockIdx.x) * ple_dim + i;
+    float v = ple[idx];
+    float ss = warp_reduce_sum(v * v);
+    __shared__ float s_sum[8];
+    if ((i & 31) == 0) s_sum[i >> 5] = ss;
+    __syncthreads();
+    if (i == 0) {
+        float tot = 0.0f;
+        for (int w = 0; w < (ple_dim >> 5); ++w) tot += s_sum[w];
+        s_sum[0] = rsqrtf(tot / (float)ple_dim + eps);
+    }
+    __syncthreads();
+    ple[idx] = v * s_sum[0] * proj_norm_w[i] * 0.70710678118f
+             + raw[idx] * sqrtf((float)ple_dim * 0.5f);
+}
+
+// gate[b] = GELU_tanh(gate[b]) * ple[b][layer]
+// Grid: (B, 1, 1), Block: (ple_dim, 1, 1)
+extern "C" __global__ void gemma4_ple_gate(
+    float* __restrict__ gate,
+    const float* __restrict__ ple,
+    int layer,
+    int n_layers,
+    int ple_dim
+) {
+    int i = threadIdx.x;
+    size_t b = blockIdx.x;
+    float x = gate[b * ple_dim + i];
+    float g = 0.5f * x * (1.0f + tanhf(0.7978845608f * (x + 0.044715f * x * x * x)));
+    gate[b * ple_dim + i] = g * ple[(b * n_layers + layer) * ple_dim + i];
 }

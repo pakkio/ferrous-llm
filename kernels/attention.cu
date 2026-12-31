@@ -72,18 +72,18 @@ extern "C" __global__ void gqa_attention_f16(
     int kv_group = n_q_heads / n_kv_heads;
     int kh = qh / kv_group;
 
-    // Load Q vector into shared memory (head_dim <= 256)
-    __shared__ float s_q[256];
+    // Load Q vector into shared memory (head_dim <= 512)
+    __shared__ float s_q[512];
     const float* q_ptr = Q + ((size_t)b * n_q_heads + qh) * head_dim;
     for (int d = tid; d < head_dim; d += blockDim.x) {
         s_q[d] = q_ptr[d];
     }
     __syncthreads();
 
-    // Each warp maintains its own online softmax state (supports head_dim up to 256 -> reps <= 8)
+    // Each warp maintains its own online softmax state (supports head_dim up to 512 -> reps <= 16)
     float m_w = -1e30f;
     float l_w = 0.0f;
-    float o_reg[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    float o_reg[16] = {};
     int reps = (head_dim + 31) >> 5; // 2 for 64, 4 for 128, 8 for 256
 
     size_t kv_stride = (size_t)n_kv_heads * head_dim;
@@ -121,7 +121,7 @@ extern "C" __global__ void gqa_attention_f16(
 
     __shared__ float s_m[4];
     __shared__ float s_l[4];
-    __shared__ float s_o[4 * 256];
+    __shared__ float s_o[4 * 512];
 
     if (lane == 0) {
         s_m[warp_id] = m_w;
@@ -130,7 +130,7 @@ extern "C" __global__ void gqa_attention_f16(
     for (int r = 0; r < reps; ++r) {
         int d = lane + (r << 5);
         if (d < head_dim) {
-            s_o[warp_id * 256 + d] = o_reg[r];
+            s_o[warp_id * 512 + d] = o_reg[r];
         }
     }
     __syncthreads();
@@ -159,10 +159,10 @@ extern "C" __global__ void gqa_attention_f16(
     int n_sub = head_dim >> 5; // 2 for 64, 4 for 128, 8 for 256
     for (int sb = warp_id; sb < n_sub; sb += 4) {
         int d = (sb << 5) + lane;
-        float val = (s_o[0 * 256 + d] * w0
-                   + s_o[1 * 256 + d] * w1
-                   + s_o[2 * 256 + d] * w2
-                   + s_o[3 * 256 + d] * w3) * inv_l;
+        float val = (s_o[0 * 512 + d] * w0
+                   + s_o[1 * 512 + d] * w1
+                   + s_o[2 * 512 + d] * w2
+                   + s_o[3 * 512 + d] * w3) * inv_l;
         if (gate_ptr != nullptr) {
             float gv = gate_ptr[d];
             val *= 1.0f / (1.0f + expf(-gv));
