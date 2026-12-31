@@ -121,7 +121,19 @@ struct Gemma4PleLayer {
     post_norm: GpuBuf,
 }
 
+/// Gemma 4 26B: dense MLP and MoE run in parallel on the attention output.
+struct Gemma4Moe {
+    post_norm_mlp: GpuBuf,
+    pre_norm_moe: GpuBuf,
+    post_norm_moe: GpuBuf,
+    router_scale: GpuBuf,
+    down_scale: Vec<f32>,
+    saved: GpuBuf, // [B, dim] attention output
+    mlp: GpuBuf,   // [B, dim] dense branch output
+}
+
 struct Gemma4Layer {
+    moe: Option<Gemma4Moe>,
     ple: Option<Gemma4PleLayer>,
     out_scale: f32,
 }
@@ -786,9 +798,6 @@ impl LlmModel {
         let shortconv_l_cache = gguf.get_u32(&format!("{pfx}.shortconv.l_cache")).unwrap_or(3) as usize;
 
         let gemma4 = if arch == ModelArch::Gemma4 {
-            if n_experts > 0 {
-                return Err("Gemma 4 MoE variants are not supported yet (only dense models)".into());
-            }
             let pattern = gguf
                 .get_bool_arr(&format!("{pfx}.attention.sliding_window_pattern"))
                 .ok_or("gemma4: missing attention.sliding_window_pattern array")?;
@@ -1114,7 +1123,8 @@ impl LlmModel {
         let mut dense_spilled = false;
         let mut first_cpu_layer: Option<usize> = None;
         for l in 0..cfg.n_layers {
-            let is_moe_layer = cfg.n_experts > 0 && gguf.has_tensor(&format!("blk.{l}.ffn_gate_exps.weight"));
+            let is_moe_layer = cfg.n_experts > 0
+                && (gguf.has_tensor(&format!("blk.{l}.ffn_gate_exps.weight")) || gguf.has_tensor(&format!("blk.{l}.ffn_gate_up_exps.weight")));
             let fits = !opts.force_cpu_only
                 && (is_moe_layer || (!dense_spilled && planned_vram + layer_vram_needs[l] <= vram_budget));
             if fits {
@@ -1128,9 +1138,10 @@ impl LlmModel {
             }
         }
 
-        if cfg.gemma4.is_some() && plan_gpu.iter().any(|&p| !p) {
+        let gemma4_needs_full_vram = cfg.gemma4.as_ref().is_some_and(|g4| g4.ple_dim > 0 || g4.n_kv_from_start < cfg.n_layers || cfg.n_experts > 0);
+        if gemma4_needs_full_vram && plan_gpu.iter().any(|&p| !p) {
             return Err(format!(
-                "gemma4 currently requires all {} layers in VRAM; lower --ctx or free GPU memory",
+                "this gemma4 layout requires all {} layers in VRAM; lower --ctx or free GPU memory",
                 cfg.n_layers
             ));
         }
@@ -1294,7 +1305,8 @@ impl LlmModel {
         let mut used_ram_for_dense = 0usize;
 
         for l in 0..cfg.n_layers {
-            let is_moe_layer = cfg.n_experts > 0 && gguf.has_tensor(&format!("blk.{l}.ffn_gate_exps.weight"));
+            let is_moe_layer = cfg.n_experts > 0
+                && (gguf.has_tensor(&format!("blk.{l}.ffn_gate_exps.weight")) || gguf.has_tensor(&format!("blk.{l}.ffn_gate_up_exps.weight")));
             let has_fused_qkv = gguf.has_tensor(&format!("blk.{l}.attn_qkv.weight"));
             let has_attn = has_fused_qkv || gguf.has_tensor(&format!("blk.{l}.attn_q.weight"));
             let is_shortconv = gguf.has_tensor(&format!("blk.{l}.shortconv.in_proj.weight"));
@@ -1366,7 +1378,7 @@ impl LlmModel {
                 };
 
                 let mut is_fused_ffn_up = false;
-                let (ffn_gate, ffn_up, ffn_down) = if !is_moe_layer && gguf.has_tensor(&format!("blk.{l}.ffn_gate.weight")) {
+                let (ffn_gate, ffn_up, ffn_down) = if (!is_moe_layer || cfg.gemma4.is_some()) && gguf.has_tensor(&format!("blk.{l}.ffn_gate.weight")) {
                     let g = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_gate.weight"))?;
                     let u = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_up.weight"))?;
                     let d = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_down.weight"))?;
@@ -1417,14 +1429,17 @@ impl LlmModel {
                         moe_down_bias_gpu = Some(upload_f32_tensor(&cuda, &gguf, &format!("blk.{l}.ffn_down_exps.bias"))?);
                     }
 
-                    let gi = gguf.tensor(&format!("blk.{l}.ffn_gate_exps.weight"))?;
-                    let ui = gguf.tensor(&format!("blk.{l}.ffn_up_exps.weight"))?;
+                    // Gemma 4 stores [gate rows | up rows] per expert in one tensor.
+                    let fused = gguf.has_tensor(&format!("blk.{l}.ffn_gate_up_exps.weight"));
+                    let gi = gguf.tensor(&format!("blk.{l}.ffn_gate{}_exps.weight", if fused { "_up" } else { "" }))?;
+                    let ui = gguf.tensor(&format!("blk.{l}.ffn_{}_exps.weight", if fused { "gate_up" } else { "up" }))?;
                     let di = gguf.tensor(&format!("blk.{l}.ffn_down_exps.weight"))?;
                     moe_gate_ty = gi.ggml_type;
                     moe_up_ty = ui.ggml_type;
                     moe_down_ty = di.ggml_type;
-                    let g_exp_bytes = gi.nbytes / cfg.n_experts;
-                    let u_exp_bytes = ui.nbytes / cfg.n_experts;
+                    let split = if fused { 2 } else { 1 };
+                    let g_exp_bytes = gi.nbytes / cfg.n_experts / split;
+                    let u_exp_bytes = ui.nbytes / cfg.n_experts / split;
                     let d_exp_bytes = di.nbytes / cfg.n_experts;
                     match &mut moe_sample_sizes {
                         Some((mg, mu, md)) => {
@@ -1440,8 +1455,8 @@ impl LlmModel {
                     moe_expert_locs.reserve(cfg.n_experts);
                     for e in 0..cfg.n_experts {
                         moe_expert_locs.push(ExpertDiskLoc {
-                            gate_off: gi.file_offset + (e * g_exp_bytes) as u64,
-                            up_off: ui.file_offset + (e * u_exp_bytes) as u64,
+                            gate_off: gi.file_offset + (e * g_exp_bytes * split) as u64,
+                            up_off: ui.file_offset + (e * u_exp_bytes * split + if fused { u_exp_bytes } else { 0 }) as u64,
                             down_off: di.file_offset + (e * d_exp_bytes) as u64,
                             gate_bytes: g_exp_bytes,
                             up_bytes: u_exp_bytes,
@@ -1462,7 +1477,22 @@ impl LlmModel {
                     };
                     let scale_name = format!("blk.{l}.layer_output_scale.weight");
                     let out_scale = if gguf.has_tensor(&scale_name) { read_f32_vec(&gguf, &scale_name)?[0] } else { 1.0 };
-                    g4.layers.push(Gemma4Layer { ple, out_scale });
+                    let moe = if is_moe_layer {
+                        let f = |n: &str| upload_f32_tensor(&cuda, &gguf, &format!("blk.{l}.{n}"));
+                        let scale_name = format!("blk.{l}.ffn_down_exps.scale");
+                        Some(Gemma4Moe {
+                            post_norm_mlp: f("post_ffw_norm_1.weight")?,
+                            pre_norm_moe: f("pre_ffw_norm_2.weight")?,
+                            post_norm_moe: f("post_ffw_norm_2.weight")?,
+                            router_scale: f("ffn_gate_inp.scale")?,
+                            down_scale: if gguf.has_tensor(&scale_name) { read_f32_vec(&gguf, &scale_name)? } else { vec![1.0; cfg.n_experts] },
+                            saved: GpuBuf::alloc(&cuda, max_batch * cfg.dim * 4)?,
+                            mlp: GpuBuf::alloc(&cuda, max_batch * cfg.dim * 4)?,
+                        })
+                    } else {
+                        None
+                    };
+                    g4.layers.push(Gemma4Layer { moe, ple, out_scale });
                 }
 
                 let is_sliding_window = layer_is_swa(&cfg, l);
@@ -1715,7 +1745,7 @@ impl LlmModel {
             moe_whole_model_fits = resident_slots >= total_experts_in_model;
             // Only enable cross-layer shadow-router NVMe prefetch when VRAM+RAM holds < 55% of experts
             // (NVMe-streaming models like 25 GB Qwen3-30B-Q6_K -> +12.7-18.5% faster; 0 overhead on Q2_K/LFM2.5-8B!).
-            moe_shadow_prefetch_en = resident_slots * 100 < total_experts_in_model * 55;
+            moe_shadow_prefetch_en = resident_slots * 100 < total_experts_in_model * 55 && cfg.gemma4.is_none();
 
             eprintln!(
                 "[moe]  Expert size {:.2} MiB | Tier0 VRAM slots: {} ({:.0} MiB, {:.1}% of {}) | Tier1 RAM slots: {} ({:.0} MiB, {:.1}%)",
@@ -1781,6 +1811,7 @@ impl LlmModel {
         let last_layer_is_moe = layers
             .last()
             .is_some_and(|ls| matches!(ls, LayerStorage::Gpu(g) if g.is_moe));
+        let last_layer_is_moe = last_layer_is_moe && cfg.gemma4.is_none();
 
         // Live-calibrate RTX 3050 P0 keepalive speed (250k warm-up ensures full P0 Boost before timing!)
         let p0_iters_per_ms = if cfg.n_experts > 0 || has_cpu_dense {
@@ -1858,7 +1889,7 @@ impl LlmModel {
         if opts.preload && model.cfg.n_experts > 0 {
             model.prewarm_moe_caches()?;
         }
-        if model.cfg.n_experts > 0 {
+        if model.cfg.n_experts > 0 && model.gemma4.is_none() {
             model.precapture_moe_graphs()?;
         }
 
@@ -2518,6 +2549,73 @@ impl LlmModel {
     }
 
     /// Gemma 4: gated per-layer-embedding residual and layer output scale.
+    /// Dense branch, router and expert input; leaves `x` zeroed for the expert sum.
+    fn launch_gemma4_moe(&self, g: &DenseLayerGpu, g4: &Gemma4Gpu, l: usize, b_cnt: usize) -> Result<(), String> {
+        let m = g4.layers[l].moe.as_ref().ok_or("gemma4: missing MoE tensors")?;
+        let dim = self.cfg.dim;
+        let eps = self.cfg.rms_eps;
+        let b = b_cnt as i32;
+        let n = (b_cnt * dim) as i32;
+        let stream = self.cuda.compute_stream;
+        let (k, s) = (&self.kernels, &self.scratch);
+        let fg = g.ffn_gate.as_ref().unwrap();
+        let fu = g.ffn_up.as_ref().unwrap();
+        let fd = g.ffn_down.as_ref().unwrap();
+        let r = g.moe_router.as_ref().unwrap();
+
+        // Dense branch
+        k.rms_norm(&self.cuda, s.x.ptr, g.ffn_norm.ptr, s.xb.ptr, dim as i32, eps, b, stream)?;
+        k.quantize_q8_1(&self.cuda, s.xb.ptr, s.x_q8.ptr, dim as i32, b, stream)?;
+        k.gemv(&self.cuda, fg.ty, fg.buf.ptr, s.xb.ptr, s.x_q8.ptr, s.gate.ptr, 0, fg.rows as i32, dim as i32, b, false, stream)?;
+        k.gemv(&self.cuda, fu.ty, fu.buf.ptr, s.xb.ptr, s.x_q8.ptr, s.up.ptr, 0, fu.rows as i32, dim as i32, b, false, stream)?;
+        if fd.ty.uses_q8_1_gpu() {
+            k.geglu_and_q8_1(&self.cuda, s.gate.ptr, s.up.ptr, s.x_q8.ptr, fg.rows as i32, b, stream)?;
+        } else {
+            k.geglu(&self.cuda, s.gate.ptr, s.up.ptr, (b_cnt * fg.rows) as i32, stream)?;
+        }
+        k.gemv(&self.cuda, fd.ty, fd.buf.ptr, s.gate.ptr, s.x_q8.ptr, s.xb.ptr, 0, dim as i32, fd.cols as i32, b, false, stream)?;
+        k.rms_norm(&self.cuda, s.xb.ptr, m.post_norm_mlp.ptr, m.mlp.ptr, dim as i32, eps, b, stream)?;
+
+        // Router
+        k.rms_norm(&self.cuda, s.x.ptr, m.router_scale.ptr, s.xb.ptr, dim as i32, eps, b, stream)?;
+        k.vec_scale(&self.cuda, s.xb.ptr, 1.0 / (dim as f32).sqrt(), n, stream)?;
+        if r.ty.uses_q8_1_gpu() {
+            k.quantize_q8_1(&self.cuda, s.xb.ptr, s.x_q8.ptr, dim as i32, b, stream)?;
+        }
+        k.gemv(&self.cuda, r.ty, r.buf.ptr, s.xb.ptr, s.x_q8.ptr, s.router_out.ptr, 0, self.cfg.n_experts as i32, dim as i32, b, false, stream)?;
+
+        // Expert input
+        k.rms_norm(&self.cuda, s.x.ptr, m.pre_norm_moe.ptr, s.xb.ptr, dim as i32, eps, b, stream)?;
+        k.quantize_q8_1(&self.cuda, s.xb.ptr, s.x_q8.ptr, dim as i32, b, stream)?;
+        self.cuda.d2h_async(s.h_router.ptr, s.router_out.ptr, b_cnt * self.cfg.n_experts * 4, stream)?;
+        self.cuda.d2h_async(s.h_x.ptr, s.xb.ptr, b_cnt * dim * 4, stream)?;
+
+        k.vec_zero(&self.cuda, m.saved.ptr, n, stream)?;
+        k.vec_add(&self.cuda, m.saved.ptr, s.x.ptr, n, stream)?;
+        k.vec_zero(&self.cuda, s.x.ptr, n, stream)
+    }
+
+    /// x = attn_out + post_ffw_norm(dense + post_ffw_norm_2(experts))
+    fn finish_gemma4_moe(&self, l: usize, b_cnt: usize) -> Result<(), String> {
+        let g4 = self.gemma4.as_ref().unwrap();
+        let m = g4.layers[l].moe.as_ref().ok_or("gemma4: missing MoE tensors")?;
+        let LayerStorage::Gpu(g) = &self.layers[l] else { return Err("gemma4: MoE layer not on GPU".into()) };
+        let dim = self.cfg.dim;
+        let eps = self.cfg.rms_eps;
+        let b = b_cnt as i32;
+        let n = (b_cnt * dim) as i32;
+        let stream = self.cuda.compute_stream;
+        let (k, s) = (&self.kernels, &self.scratch);
+        let pn = g.ffn_post_norm.as_ref().ok_or("gemma4: missing post_ffw_norm")?;
+        k.rms_norm(&self.cuda, s.x.ptr, m.post_norm_moe.ptr, s.xb2.ptr, dim as i32, eps, b, stream)?;
+        k.vec_add(&self.cuda, s.xb2.ptr, m.mlp.ptr, n, stream)?;
+        k.rms_norm(&self.cuda, s.xb2.ptr, pn.ptr, s.xb.ptr, dim as i32, eps, b, stream)?;
+        k.vec_zero(&self.cuda, s.x.ptr, n, stream)?;
+        k.vec_add(&self.cuda, s.x.ptr, m.saved.ptr, n, stream)?;
+        k.vec_add(&self.cuda, s.x.ptr, s.xb.ptr, n, stream)?;
+        self.launch_gemma4_ple(g4, l, b_cnt)
+    }
+
     fn launch_gemma4_ple(&self, g4: &Gemma4Gpu, l: usize, b_cnt: usize) -> Result<(), String> {
         let dim = self.cfg.dim;
         let eps = self.cfg.rms_eps;
@@ -2657,6 +2755,8 @@ impl LlmModel {
             if let Some(ref g4) = self.gemma4 {
                 self.launch_gemma4_ple(g4, l, b_cnt)?;
             }
+        } else if let Some(ref g4) = self.gemma4 {
+            self.launch_gemma4_moe(g, g4, l, b_cnt)?;
         } else {
             // MoE: need BOTH xb (for F32 router + CPU experts) AND x_q8 (for GPU VRAM hot experts)!
             let r = g.moe_router.as_ref().unwrap();
@@ -3185,7 +3285,7 @@ impl LlmModel {
         }
 
         // Upload dynamic d_pos once per step for MoE per-layer trunk CUDA Graphs (B=1..8!)
-        let use_moe_trunk_graph = is_decode && b_cnt <= 8 && self.cfg.n_experts > 0;
+        let use_moe_trunk_graph = is_decode && b_cnt <= 8 && self.cfg.n_experts > 0 && self.gemma4.is_none();
         self.set_mapped_delta_flag(false);
         if use_moe_trunk_graph {
             unsafe { *(self.scratch.h_pos.ptr as *mut i32) = start_pos as i32; }
@@ -3243,6 +3343,9 @@ impl LlmModel {
                             stats.pcie_bytes_xfer += (b_cnt * (self.cfg.n_experts + dim) * 4) as u64;
                         }
                         self.execute_moe_layer(l, b_cnt, is_decode, false, false, stats)?;
+                        if self.gemma4.is_some() {
+                            self.finish_gemma4_moe(l, b_cnt)?;
+                        }
                     }
                 }
             } else {
@@ -3497,6 +3600,15 @@ impl LlmModel {
             }
         }
 
+        // Gemma 4 scales each expert's output (ffn_down_exps.scale): fold it into the route weights.
+        if let Some(m) = self.gemma4.as_ref().and_then(|g4| g4.layers[l].moe.as_ref()) {
+            for (eid, routes) in expert_routes.iter_mut() {
+                for r in routes.iter_mut() {
+                    r.1 *= m.down_scale[*eid];
+                }
+            }
+        }
+
         // 3. Classify active experts across Tier 0 (VRAM), Tier 1 (RAM LRU), In-Flight Prefetch, & Tier 2 (NVMe Cold)
         let mut gpu_jobs: Vec<(usize, VramExpertPtrs, Vec<(usize, f32)>)> = Vec::new();
         let mut cpu_ram_hits: Vec<(usize, usize, Vec<(usize, f32)>)> = Vec::new();
@@ -3564,7 +3676,7 @@ impl LlmModel {
             let ub_base = g.moe_up_bias_gpu.as_ref().map(|b| b.ptr);
             let db_base = g.moe_down_bias_gpu.as_ref().map(|b| b.ptr);
 
-            let can_batch_gpu = !is_gpt_oss
+            let can_batch_gpu = !is_gpt_oss && self.cfg.gemma4.is_none()
                 && gb_base.is_none()
                 && ub_base.is_none()
                 && db_base.is_none()
@@ -3669,7 +3781,13 @@ impl LlmModel {
                         let acc_ptr = self.scratch.moe_acc.ptr + (bi * dim * 4) as u64;
                         self.kernels.gemv(&self.cuda, g_ty, ptrs.gate, x_ptr, xq_ptr, self.scratch.gate.ptr, gb_ptr, effn as i32, dim as i32, 1, false, stream)?;
                         self.kernels.gemv(&self.cuda, u_ty, ptrs.up, x_ptr, xq_ptr, self.scratch.up.ptr, ub_ptr, effn as i32, dim as i32, 1, false, stream)?;
-                        if is_gpt_oss {
+                        if self.cfg.is_geglu {
+                            if d_ty.uses_q8_1_gpu() {
+                                self.kernels.geglu_and_q8_1(&self.cuda, self.scratch.gate.ptr, self.scratch.up.ptr, self.scratch.mid_q8.ptr, effn as i32, 1, stream)?;
+                            } else {
+                                self.kernels.geglu(&self.cuda, self.scratch.gate.ptr, self.scratch.up.ptr, effn as i32, stream)?;
+                            }
+                        } else if is_gpt_oss {
                             self.kernels.swiglu_oai(&self.cuda, self.scratch.gate.ptr, self.scratch.up.ptr, effn as i32, 1.702, 7.0, stream)?;
                             if d_ty.uses_q8_1_gpu() {
                                 self.kernels.quantize_q8_1(&self.cuda, self.scratch.gate.ptr, self.scratch.mid_q8.ptr, effn as i32, 1, stream)?;
@@ -4161,6 +4279,7 @@ impl LlmModel {
         subset: &[(usize, usize, Vec<(usize, f32)>)],
         zero_delta: bool,
     ) {
+        let is_gemma4 = self.cfg.gemma4.is_some();
         if subset.is_empty() {
             return;
         }
@@ -4256,7 +4375,7 @@ impl LlmModel {
                             let uc = uv.clamp(-7.0, 7.0);
                             (gc / (1.0 + (-1.702 * gc).exp())) * (uc + 1.0)
                         } else {
-                            (gv / (1.0 + (-gv).exp())) * uv
+                            if is_gemma4 { cpu_gelu_tanh(gv) * uv } else { (gv / (1.0 + (-gv).exp())) * uv }
                         };
                         unsafe {
                             *gate_base.add(job.mid_base * effn + r) = act;
@@ -4278,7 +4397,7 @@ impl LlmModel {
                                 let uc = uv.clamp(-7.0, 7.0);
                                 (gc / (1.0 + (-1.702 * gc).exp())) * (uc + 1.0)
                             } else {
-                                (gv / (1.0 + (-gv).exp())) * uv
+                                if is_gemma4 { cpu_gelu_tanh(gv) * uv } else { (gv / (1.0 + (-gv).exp())) * uv }
                             };
                             unsafe {
                                 *gate_base.add((job.mid_base + t) * effn + r) = act;
@@ -4385,8 +4504,6 @@ impl LlmModel {
         debug_assert!(b_cnt <= 16, "CPU dense VNNI batch must be <= 16");
         let dim = self.cfg.dim;
         let n_heads = self.cfg.n_heads;
-        let hd = self.cfg.head_dim;
-        let q_dim = n_heads * hd;
         let ffn_dim = self.cfg.ffn_dim;
         let eps = self.cfg.rms_eps;
         let scale = self.cfg.attn_scale;
@@ -4495,6 +4612,14 @@ impl LlmModel {
                 }
             }
 
+            // Head width and RoPE span differ between Gemma 4 global and sliding-window layers.
+            let hd = layer_head_dim(&self.cfg, l);
+            let q_dim = n_heads * hd;
+            let is_gemma4 = self.cfg.gemma4.is_some();
+            let is_swa_layer = layer_is_swa(&self.cfg, l);
+            let mut layer_cfg = self.cfg.clone();
+            layer_cfg.head_dim = hd;
+            layer_cfg.rope_dim = layer_rope_dim(&self.cfg, l);
             let kv_heads = self.cfg.kv_heads_per_layer[l].max(1);
             let kv_dim = kv_heads * hd;
             let kv_group = n_heads / kv_heads;
@@ -4680,7 +4805,7 @@ impl LlmModel {
 
             // K-Norm + RoPE(K) + CPU FP16 KV Cache Update (zero PCIe/WDDM roundtrips!)
             let freq_base_l = layer_rope_base(&self.cfg, l);
-            let rf_cpu = self.rope_factors_cpu.as_deref();
+            let rf_cpu = self.rope_factors_cpu.as_deref().filter(|_| !(is_gemma4 && is_swa_layer));
             let win_l = if meta.is_sliding_window { self.cfg.sliding_window } else { 0 };
             let k_cache = self.kv.k_cpu_layers[l].as_mut().unwrap();
             let v_cache = self.kv.v_cpu_layers[l].as_mut().unwrap();
@@ -4699,7 +4824,16 @@ impl LlmModel {
                 let freq_scale_l = layer_rope_freq_scale(&self.cfg, l);
                 for h in 0..kv_heads {
                     let sl = &mut self.cpu_k[(bi * kv_heads + h) * hd..(bi * kv_heads + h + 1) * hd];
-                    cpu_apply_rope_head_ex(sl, pos, &self.cfg, freq_base_l, freq_scale_l, rf_cpu);
+                    cpu_apply_rope_head_ex(sl, pos, &layer_cfg, freq_base_l, freq_scale_l, rf_cpu);
+                }
+                if is_gemma4 {
+                    // Weightless RMS norm on V.
+                    for h in 0..kv_heads {
+                        let sl = &mut self.cpu_v[(bi * kv_heads + h) * hd..(bi * kv_heads + h + 1) * hd];
+                        let ss: f32 = sl.iter().map(|&v| v * v).sum();
+                        let sc = 1.0 / (ss / hd as f32 + eps).sqrt();
+                        sl.iter_mut().for_each(|v| *v *= sc);
+                    }
                 }
                 let dst_off = pos * kv_dim;
                 f32_slice_to_f16_fast(&self.cpu_k[bi * kv_dim..(bi + 1) * kv_dim], &mut k_cache[dst_off..dst_off + kv_dim]);
@@ -4714,7 +4848,7 @@ impl LlmModel {
                 let q_norm_ref = meta.attn_q_norm.as_deref();
                 let kc_slice: &[u16] = k_cache.as_slice();
                 let vc_slice: &[u16] = v_cache.as_slice();
-                let cfg_ref = &self.cfg;
+                let cfg_ref = &layer_cfg;
 
                 self.cpu_pool.parallel_for(|tid, nt| {
                     let chunk = (total_qh + nt - 1) / nt;

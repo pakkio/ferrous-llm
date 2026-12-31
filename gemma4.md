@@ -1,4 +1,4 @@
-# Gemma 4 E2B and 12B support
+# Gemma 4 support
 
 Tested with `gemma-4-E2B-it-Q4_K_M.gguf` on a GTX 1080 (`FERROUS_CUDA_ARCH=sm_61`): about 80 tokens/s decode, about 1.5 GB of VRAM.
 
@@ -27,9 +27,18 @@ Tested with `gemma-4-12B-it-QAT-Q4_0.gguf` on the same GTX 1080.
 - **Not tested:** prompts longer than the 1024-token sliding window, multi-turn chat.
 - **Chat template:** the official template adds an empty thought block to the prompt; ferrous-llm does not, and the model wrote it into its answer.
 
+## E4B
+
+`gemma-4-E4B-it-Q4_K_M.gguf`: on four prompts (one of about 700 tokens) the top next token matches llama.cpp and its log-probability is within about 0.3. No code changes were needed.
+
+## 26B-A4B and 31B: not certified
+
+- **26B-A4B:** `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` loads and answers "The capital of France is" with "Paris", at about 2 tokens/s with `--ctx 1024`. Its scores have not been compared with llama.cpp.
+- **31B:** CPU / NVMe offload for this layout is written and compiles, but has not been run on any model.
+
 ## Limits
 
-- E2B and 12B layouts are supported. E4B is untested, 31B is unverified, 26B MoE is not supported.
+- **Certified:** E2B, E4B and 12B. **Not certified:** 26B-A4B and 31B.
 - The whole model has to fit in VRAM. No CPU or NVMe offload, no vision or audio.
 - No unit tests yet for the new tokenizer or kernels.
 
@@ -51,10 +60,10 @@ The changes identified before implementation, with their current status.
 | Per-layer input embeddings, including decode graph replay (E2B / E4B) | Done |
 | Per-layer FFN widths | Done |
 | CPU / NVMe dense offload path | Pending (full-VRAM only for now) |
-| E4B verification | Pending |
+| E4B verification | Done |
 | 12B layout (no shared KV or per-layer embeddings, no `attn_v` on full-attention layers) | Done |
-| 31B verification | Pending |
-| 26B-A4B MoE: parallel MLP and MoE, router changes, GELU experts, fused gate/up, shadow prefetch off | Pending |
+| 31B certification (needs CPU / NVMe offload) | Pending: code written, never run |
+| 26B-A4B MoE: parallel MLP and MoE, router changes, GELU experts, fused gate/up, shadow prefetch off | Implemented, not certified |
 | Vision and audio | Out of scope |
 
 ## Suggested next adaptations
@@ -68,5 +77,5 @@ Not implemented yet.
 | Reduce 12B VRAM use, or allow some layers in RAM | It barely fits in 8 GB and slows down at `--ctx 1024` |
 | Compare E2B layer by layer with llama.cpp | Two of four greedy continuations drift; rounding is assumed, not proven |
 | Unit tests for the `gemma4` tokenizer and kernels | None yet |
-| Verify E4B and 31B on real GGUF files | Untested |
-| 26B-A4B MoE support | Needs parallel MLP and MoE, and router changes |
+| Certify 31B on the real GGUF file | Never run |
+| Certify 26B-A4B against llama.cpp | Runs and answers, scores not yet compared |
