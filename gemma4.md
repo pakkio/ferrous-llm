@@ -56,3 +56,17 @@ The changes identified before implementation, with their current status.
 | 31B verification | Pending |
 | 26B-A4B MoE: parallel MLP and MoE, router changes, GELU experts, fused gate/up, shadow prefetch off | Pending |
 | Vision and audio | Out of scope |
+
+## Suggested next adaptations
+
+Not implemented yet.
+
+| Adaptation | Why |
+|---|---|
+| Add the empty `<\|channel>thought` / `<channel\|>` block to the 12B generation prompt when thinking is off | Matches the official template, so answers do not start with those tags |
+| Test 12B prompts longer than the 1024-token sliding window, and multi-turn chat | Not covered so far |
+| Reduce 12B VRAM use, or allow some layers in RAM | It barely fits in 8 GB and slows down at `--ctx 1024` |
+| Compare E2B layer by layer with llama.cpp | Two of four greedy continuations drift; rounding is assumed, not proven |
+| Unit tests for the `gemma4` tokenizer and kernels | None yet |
+| Verify E4B and 31B on real GGUF files | Untested |
+| 26B-A4B MoE support | Needs parallel MLP and MoE, and router changes |
