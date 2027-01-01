@@ -35,12 +35,19 @@ Tested with `gemma-4-12B-it-QAT-Q4_0.gguf` on the same GTX 1080.
 
 - **26B-A4B:** `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` loads and answers "The capital of France is" with "Paris", at about 2 tokens/s with `--ctx 1024`. Compared with llama.cpp on four prompts: the top next token matches on three, but on one the top two are swapped, and lower-ranked tokens and scores differ more than on E4B. The cause has not been investigated.
 - **26B-A4B re-run on an RTX 4060 Laptop (8 GB, 11 GB RAM):** with `--chat --ctx 2048` it answers "What is the capital of France?" with "Paris" (after an empty thought block). On a 310-token, four-part prompt it decoded 937 tokens at 11.2 tokens/s (prompt 16.7 tokens/s), with 72% of expert reads from VRAM, 28% from RAM and 0.2% from NVMe. The Rust code it wrote compiled and its two tests passed. Not compared with llama.cpp again, so still not certified. On the same machine, loads failed at random with `CUDA error 2` (cuMemAlloc) or `CUDA error 700` on several Gemma models, including E2B and E4B, and the untouched `HEAD` failed too. The errors went away on their own without a code change and I did not find the cause. The E2B and E4B files here are q4_0, not the Q4_K_M files tested earlier, and were not re-checked after the errors cleared.
-- **31B:** CPU / NVMe offload for this layout is written and compiles, but has not been run on any model.
+- **31B:** runs with CPU / NVMe offload; see below. Only short outputs have been compared.
+
+## CPU / NVMe offload (2027-01-01, GTX 1080)
+
+- **Fixed:** CPU and NVMe dense layers skipped `layer_output_scale`, which gave garbage with about 10 or more offloaded layers. Loading also required `attn_v`, which some layers lack.
+- **31B Q4_K_M:** with `--vram-mb 6500 --ctx 256` (18 GPU, 13 RAM, 29 NVMe layers) the greedy output matches llama.cpp b13876 on four short prompts (about 6 tokens each). Decode 0.07-0.14 tokens/s. This is a sanity check, not full certification.
+- **Speculative n-gram, 12B:** same text with it on and off, 18 of 18 guesses accepted. All on GPU: 5.20 to 5.06 tokens/s. With 15 layers in RAM: 4.39 to 5.09. Rejected guesses (KV rewind) were not exercised. Not tested on 31B.
+- These runs used a build from before the qwen35moe commits.
 
 ## Limits
 
 - **Certified:** E2B, E4B and 12B. **Not certified:** 26B-A4B and 31B.
-- The whole model has to fit in VRAM. No CPU or NVMe offload, no vision or audio.
+- E2B, E4B and 12B were certified fully in VRAM. No vision or audio.
 - No unit tests yet for the new tokenizer or kernels.
 
 ## Adaptations for Gemma 4
@@ -60,10 +67,10 @@ The changes identified before implementation, with their current status.
 | Shared KV cache for the last 20 layers (E2B / E4B) | Done |
 | Per-layer input embeddings, including decode graph replay (E2B / E4B) | Done |
 | Per-layer FFN widths | Done |
-| CPU / NVMe dense offload path | Pending (full-VRAM only for now) |
+| CPU / NVMe dense offload path | Done (short-output check only) |
 | E4B verification | Done |
 | 12B layout (no shared KV or per-layer embeddings, no `attn_v` on full-attention layers) | Done |
-| 31B certification (needs CPU / NVMe offload) | Pending: code written, never run |
+| 31B certification (needs CPU / NVMe offload) | Partial: matches llama.cpp on four short prompts |
 | 26B-A4B MoE: parallel MLP and MoE, router changes, GELU experts, fused gate/up, shadow prefetch off | Implemented, not certified |
 | Vision and audio | Out of scope |
 
@@ -78,5 +85,5 @@ Not implemented yet.
 | Reduce 12B VRAM use, or allow some layers in RAM | It barely fits in 8 GB and slows down at `--ctx 1024` |
 | Compare E2B layer by layer with llama.cpp | Two of four greedy continuations drift; rounding is assumed, not proven |
 | Unit tests for the `gemma4` tokenizer and kernels | None yet |
-| Certify 31B on the real GGUF file | Never run |
+| Certify 31B on longer outputs | Only about 6 tokens compared |
 | Certify 26B-A4B against llama.cpp | Top token matches on 3 of 4 prompts; differences not explained |
