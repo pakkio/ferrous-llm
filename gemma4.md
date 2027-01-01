@@ -34,6 +34,7 @@ Tested with `gemma-4-12B-it-QAT-Q4_0.gguf` on the same GTX 1080.
 ## 26B-A4B and 31B: not certified
 
 - **26B-A4B:** `gemma-4-26B-A4B-it-UD-Q4_K_M.gguf` loads and answers "The capital of France is" with "Paris", at about 2 tokens/s with `--ctx 1024`. Compared with llama.cpp on four prompts: the top next token matches on three, but on one the top two are swapped, and lower-ranked tokens and scores differ more than on E4B. The cause has not been investigated.
+- **26B-A4B re-run on an RTX 4060 Laptop (8 GB, 11 GB RAM):** with `--chat --ctx 2048` it answers "What is the capital of France?" with "Paris" (after an empty thought block). On a 310-token, four-part prompt it decoded 937 tokens at 11.2 tokens/s (prompt 16.7 tokens/s), with 72% of expert reads from VRAM, 28% from RAM and 0.2% from NVMe. The Rust code it wrote compiled and its two tests passed. Not compared with llama.cpp again, so still not certified. On the same machine, loads failed at random with `CUDA error 2` (cuMemAlloc) or `CUDA error 700` on several Gemma models, including E2B and E4B, and the untouched `HEAD` failed too. The errors went away on their own without a code change and I did not find the cause. The E2B and E4B files here are q4_0, not the Q4_K_M files tested earlier, and were not re-checked after the errors cleared.
 - **31B:** CPU / NVMe offload for this layout is written and compiles, but has not been run on any model.
 
 ## Limits
