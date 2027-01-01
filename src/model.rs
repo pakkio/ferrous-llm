@@ -1261,7 +1261,7 @@ impl LlmModel {
                 let names: [Option<String>; 7] = [
                     Some(if is_fqkv { format!("blk.{l}.attn_qkv.weight") } else { format!("blk.{l}.attn_q.weight") }),
                     if is_fqkv { None } else { Some(format!("blk.{l}.attn_k.weight")) },
-                    if is_fqkv { None } else { Some(format!("blk.{l}.attn_v.weight")) },
+                    if is_fqkv { None } else if cfg.gemma4.is_some() && !gguf.has_tensor(&format!("blk.{l}.attn_v.weight")) { Some(format!("blk.{l}.attn_k.weight")) } else { Some(format!("blk.{l}.attn_v.weight")) },
                     Some(format!("blk.{l}.attn_output.weight")),
                     if is_ffup { None } else { Some(format!("blk.{l}.ffn_gate.weight")) },
                     Some(format!("blk.{l}.ffn_up.weight")),
@@ -1559,9 +1559,14 @@ impl LlmModel {
                     let ffn_norm = upload_f32_tensor(&cuda, &gguf, &format!("blk.{l}.ffn_norm.weight"))?;
                     let q = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_q.weight"))?;
                     let k = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_k.weight"))?;
-                    let v = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_v.weight"))?;
+                    // Gemma 4 layers may omit attn_v: V is then the raw K projection.
+                    let v = if cfg.gemma4.is_some() && !gguf.has_tensor(&format!("blk.{l}.attn_v.weight")) {
+                        None
+                    } else {
+                        Some(upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_v.weight"))?)
+                    };
                     let o = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.attn_output.weight"))?;
-                    trunk_bytes += (q.buf.bytes + k.buf.bytes + v.buf.bytes + o.buf.bytes) as u64;
+                    trunk_bytes += (q.buf.bytes + k.buf.bytes + v.as_ref().map_or(0, |v| v.buf.bytes) + o.buf.bytes) as u64;
                     let (fg, fu) = if has_b_ffn_gu {
                         let g = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_gate.weight"))?;
                         let u = upload_weight_tensor_direct(&cuda, &mut direct_loader, &mut load_stage, &gguf, &format!("blk.{l}.ffn_up.weight"))?;
@@ -1577,7 +1582,7 @@ impl LlmModel {
                         attn_q_bias: opt_f32("attn_q.bias")?,
                         attn_k: Some(k),
                         attn_k_bias: opt_f32("attn_k.bias")?,
-                        attn_v: Some(v),
+                        attn_v: v,
                         attn_v_bias: opt_f32("attn_v.bias")?,
                         attn_o: Some(o),
                         attn_o_bias: opt_f32("attn_output.bias")?,
@@ -1629,6 +1634,8 @@ impl LlmModel {
                 };
                 let attn_v = if is_fused_qkv {
                     attn_q.clone()
+                } else if cfg.gemma4.is_some() && !gguf.has_tensor(&format!("blk.{l}.attn_v.weight")) {
+                    attn_k.clone() // V is the K projection; same weights give the same output
                 } else {
                     gguf.tensor(&format!("blk.{l}.attn_v.weight"))?.clone()
                 };
@@ -5140,6 +5147,15 @@ impl LlmModel {
                         }
                     }
                 }
+
+            // Gemma 4: per-layer output scale (same as the GPU path)
+            if is_gemma4 {
+                let name = format!("blk.{l}.layer_output_scale.weight");
+                if self.gguf.has_tensor(&name) {
+                    let sc = read_f32_vec(&self.gguf, &name)?[0];
+                    for v in &mut self.cpu_x_host[..b_cnt * dim] { *v *= sc; }
+                }
+            }
             }
 
             if is_decode {
