@@ -147,7 +147,7 @@ cargo test --release -- --nocapture
 We never claim support for an architecture or quantization until a real GGUF is run end-to-end and parity-checked against `llama.cpp`. Currently deferred to dedicated milestones (all rejected cleanly with helpful errors rather than crashing or printing silent garbage):
 
 - **Vision / Multimodal (`mmproj` / CLIP / SigLIP / Qwen-VL / Gemma-3-VL image input):** Companion text GGUFs run text-only cleanly; `mmproj` projector files exit cleanly with a clear diagnostic until a dedicated zero-dependency vision encoder milestone lands.
-- **Gemma 4:** **E2B**, **E4B** and **12B** are supported (text only; see [gemma4.md](gemma4.md)). **26B-A4B** and **31B** are experimental and not certified. `qwen35moe` is rejected with an error.
+- **Gemma 4:** **E2B**, **E4B** and **12B** are supported (text only; see [gemma4.md](gemma4.md)). **26B-A4B** and **31B** are experimental and not certified. **Qwen3.5-MoE (`qwen35moe`)** runs on the 3-tier expert engine, experimental: `Qwen3.5-35B-A3B-Q4_K_M` gives sensible text and top tokens (`Paris`, `Jupiter`) at about 1.4 tokens/s on an 8 GB GPU, but it has not been compared with llama.cpp.
 - **Larger Unverified Variants:** Gemma 3 4B/12B/27B linear RoPE scaling (`factor=8` on global layers), DeepSeek-V3/R1 `q_lora_rank > 0` / group-limited routing, and untied `qwen35` (e.g., `Qwen3.8-27B`) are code-implemented and unit-tested, but not yet run on those multi-GB GGUFs locally.
 - **Dense I-Quant Kernel Speed:** Dense I-quants (`IQ4_XS`, `IQ3_*`, `IQ2_*`, `IQ1_*`) are mathematically verified against `llama.cpp` (`gemma-2-2b-IQ4_XS` runs at `16.05 T/s` on RTX 3050); 2-row warp-LUT micro-optimization is planned next.
 

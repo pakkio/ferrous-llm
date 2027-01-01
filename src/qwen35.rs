@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -10,7 +11,11 @@ use crate::quant::{
     CpuPool, CpuQ8Block, GgmlType, dequantize_row, quantize_f32_to_cpu_q8,
     vec_dot_quant_multi_dispatched,
 };
+use crate::qwen35_moe::{
+    ExpertLayerInfo, MoeScratch, MoeTiers, qwen35moe_route_topk, run_routed_experts, sigmoid,
+};
 use crate::sampler::Sampler;
+use crate::tiered::ExpertDiskLoc;
 use crate::tokenizer::Tokenizer;
 
 #[derive(Debug, Clone)]
@@ -19,6 +24,10 @@ pub struct Qwen35Config {
     pub n_layers_all: usize,
     pub dim: usize,
     pub ffn_dim: usize,
+    /// Routed experts (0 for dense `qwen35`). `ffn_dim` is then the shared-expert width.
+    pub n_experts: usize,
+    pub n_experts_used: usize,
+    pub expert_ffn_dim: usize,
     pub vocab_size: usize,
     pub context_length: usize,
     pub n_heads: usize,
@@ -37,12 +46,28 @@ pub struct Qwen35Config {
 
 impl Qwen35Config {
     pub fn from_gguf(g: &GgufFile) -> Result<Self, String> {
-        let p = "qwen35";
+        let p = match g.get_str("general.architecture") {
+            Some("qwen35moe") => "qwen35moe",
+            _ => "qwen35",
+        };
         let n_layers_all = g.get_u32(&format!("{p}.block_count")).ok_or("missing qwen35.block_count")? as usize;
         let nextn = g.get_u32(&format!("{p}.nextn_predict_layers")).unwrap_or(0) as usize;
         let n_layers = n_layers_all.saturating_sub(nextn);
         let dim = g.get_u32(&format!("{p}.embedding_length")).ok_or("missing qwen35.embedding_length")? as usize;
-        let ffn_dim = g.get_u32(&format!("{p}.feed_forward_length")).ok_or("missing qwen35.feed_forward_length")? as usize;
+        let n_experts = g.get_u32(&format!("{p}.expert_count")).unwrap_or(0) as usize;
+        let n_experts_used = g.get_u32(&format!("{p}.expert_used_count")).unwrap_or(0) as usize;
+        let expert_ffn_dim = g.get_u32(&format!("{p}.expert_feed_forward_length")).unwrap_or(0) as usize;
+        let ffn_dim = if n_experts > 0 {
+            if n_experts_used == 0 || n_experts_used > n_experts || expert_ffn_dim == 0 {
+                return Err(format!(
+                    "Invalid {p} MoE config: experts={n_experts}, used={n_experts_used}, expert_ffn={expert_ffn_dim}"
+                ));
+            }
+            // Shared-expert width; older converters omit the key and reuse the routed width.
+            g.get_u32(&format!("{p}.expert_shared_feed_forward_length")).unwrap_or(expert_ffn_dim as u32) as usize
+        } else {
+            g.get_u32(&format!("{p}.feed_forward_length")).ok_or("missing qwen35.feed_forward_length")? as usize
+        };
         let n_heads = g.get_u32(&format!("{p}.attention.head_count")).ok_or("missing qwen35.attention.head_count")? as usize;
         let n_kv_heads = g.get_u32(&format!("{p}.attention.head_count_kv")).unwrap_or(2) as usize;
         let head_dim = g.get_u32(&format!("{p}.attention.key_length")).unwrap_or(256) as usize;
@@ -110,6 +135,9 @@ impl Qwen35Config {
             n_layers_all,
             dim,
             ffn_dim,
+            n_experts,
+            n_experts_used,
+            expert_ffn_dim,
             vocab_size,
             context_length,
             n_heads,
@@ -209,9 +237,24 @@ struct Qwen35Layer {
     attn_norm: GpuBuf,
     post_attn_norm: GpuBuf,
     mixer: Qwen35Mixer,
-    ffn_gate: LinearWeight,
-    ffn_up: LinearWeight,
-    ffn_down: LinearWeight,
+    ffn: Qwen35Ffn,
+}
+
+/// Dense SwiGLU, or (for `qwen35moe`) a routed top-k expert FFN plus a gated shared expert.
+enum Qwen35Ffn {
+    Dense {
+        gate: LinearWeight,
+        up: LinearWeight,
+        down: LinearWeight,
+    },
+    Moe {
+        router: LinearWeight,       // [dim, n_experts]
+        shexp_gate_inp: LinearWeight, // [dim] -> 1 logit; sigmoid scales the shared expert
+        shexp_gate: LinearWeight,
+        shexp_up: LinearWeight,
+        shexp_down: LinearWeight,
+        experts: ExpertLayerInfo,
+    },
 }
 
 struct GdnState {
@@ -262,6 +305,8 @@ pub struct Qwen35Model {
     attn_k_caches: Vec<GpuBuf>,
     attn_v_caches: Vec<GpuBuf>,
     scratch: Qwen35Scratch,
+    moe_scratch: Option<MoeScratch>,
+    moe_tiers: Option<MoeTiers>,
     pub kv_pos: usize,
     pub max_seq: usize,
     pub peak_vram_bytes: usize,
@@ -361,6 +406,8 @@ impl Qwen35Model {
         let mut gdn_idx = 0usize;
         let mut attn_idx = 0usize;
         let mut gpu_layers = 0usize;
+        let mut max_exp_bytes = (0usize, 0usize, 0usize);
+        let mut total_moe_experts = 0usize;
 
         for il in 0..cfg.n_layers {
             let mut layer_bytes = 0usize;
@@ -384,9 +431,18 @@ impl Qwen35Model {
                 layer_bytes += gguf.tensor(&format!("blk.{il}.attn_v.weight"))?.nbytes;
                 layer_bytes += gguf.tensor(&format!("blk.{il}.attn_output.weight"))?.nbytes;
             }
-            layer_bytes += gguf.tensor(&format!("blk.{il}.ffn_gate.weight"))?.nbytes;
-            layer_bytes += gguf.tensor(&format!("blk.{il}.ffn_up.weight"))?.nbytes;
-            layer_bytes += gguf.tensor(&format!("blk.{il}.ffn_down.weight"))?.nbytes;
+            // Routed experts live in the tiered caches, not in the per-layer VRAM budget.
+            let (ffn_names, ffn_extra): (&[&str], &[&str]) = if cfg.n_experts > 0 {
+                (
+                    &["ffn_gate_inp", "ffn_gate_inp_shexp", "ffn_gate_shexp", "ffn_up_shexp", "ffn_down_shexp"],
+                    &[],
+                )
+            } else {
+                (&["ffn_gate", "ffn_up", "ffn_down"], &[])
+            };
+            for n in ffn_names.iter().chain(ffn_extra.iter()) {
+                layer_bytes += gguf.tensor(&format!("blk.{il}.{n}.weight"))?.nbytes;
+            }
 
             let on_gpu = !opts.force_cpu_only && layer_bytes <= vram_rem;
             if on_gpu {
@@ -451,17 +507,54 @@ impl Qwen35Model {
                 }
             };
 
-            let ffn_gate = LinearWeight::load(&gguf, &format!("blk.{il}.ffn_gate.weight"), &cuda, on_gpu)?;
-            let ffn_up = LinearWeight::load(&gguf, &format!("blk.{il}.ffn_up.weight"), &cuda, on_gpu)?;
-            let ffn_down = LinearWeight::load(&gguf, &format!("blk.{il}.ffn_down.weight"), &cuda, on_gpu)?;
+            let ffn = if cfg.n_experts > 0 {
+                let lw = |n: &str| LinearWeight::load(&gguf, &format!("blk.{il}.{n}.weight"), &cuda, on_gpu);
+                let g_info = gguf.tensor(&format!("blk.{il}.ffn_gate_exps.weight"))?;
+                let u_info = gguf.tensor(&format!("blk.{il}.ffn_up_exps.weight"))?;
+                let d_info = gguf.tensor(&format!("blk.{il}.ffn_down_exps.weight"))?;
+                let (g_exp, u_exp, d_exp) = (
+                    g_info.nbytes / cfg.n_experts,
+                    u_info.nbytes / cfg.n_experts,
+                    d_info.nbytes / cfg.n_experts,
+                );
+                max_exp_bytes = (max_exp_bytes.0.max(g_exp), max_exp_bytes.1.max(u_exp), max_exp_bytes.2.max(d_exp));
+                let locs = (0..cfg.n_experts)
+                    .map(|e| ExpertDiskLoc {
+                        gate_off: g_info.file_offset + (e * g_exp) as u64,
+                        gate_bytes: g_exp,
+                        up_off: u_info.file_offset + (e * u_exp) as u64,
+                        up_bytes: u_exp,
+                        down_off: d_info.file_offset + (e * d_exp) as u64,
+                        down_bytes: d_exp,
+                    })
+                    .collect();
+                total_moe_experts += cfg.n_experts;
+                Qwen35Ffn::Moe {
+                    router: lw("ffn_gate_inp")?,
+                    shexp_gate_inp: lw("ffn_gate_inp_shexp")?,
+                    shexp_gate: lw("ffn_gate_shexp")?,
+                    shexp_up: lw("ffn_up_shexp")?,
+                    shexp_down: lw("ffn_down_shexp")?,
+                    experts: ExpertLayerInfo {
+                        gate_ty: g_info.ggml_type,
+                        up_ty: u_info.ggml_type,
+                        down_ty: d_info.ggml_type,
+                        locs,
+                    },
+                }
+            } else {
+                Qwen35Ffn::Dense {
+                    gate: LinearWeight::load(&gguf, &format!("blk.{il}.ffn_gate.weight"), &cuda, on_gpu)?,
+                    up: LinearWeight::load(&gguf, &format!("blk.{il}.ffn_up.weight"), &cuda, on_gpu)?,
+                    down: LinearWeight::load(&gguf, &format!("blk.{il}.ffn_down.weight"), &cuda, on_gpu)?,
+                }
+            };
 
             layers.push(Qwen35Layer {
                 attn_norm,
                 post_attn_norm,
                 mixer,
-                ffn_gate,
-                ffn_up,
-                ffn_down,
+                ffn,
             });
         }
 
@@ -519,6 +612,17 @@ impl Qwen35Model {
         let threads = if opts.cpu_threads > 0 { opts.cpu_threads } else { 6 };
         let cpu_pool = CpuPool::new(threads);
 
+        let (moe_scratch, moe_tiers) = if cfg.n_experts > 0 {
+            let ms = MoeScratch::alloc(&cuda, max_batch, cfg.dim, cfg.n_experts, cfg.expert_ffn_dim)?;
+            let tiers = MoeTiers::new(
+                &cuda, path, opts.force_cpu_only, opts.vram_budget_mb, opts.ram_cache_mb, reserve,
+                max_exp_bytes.0, max_exp_bytes.1, max_exp_bytes.2, cfg.n_layers, cfg.n_experts, total_moe_experts,
+            )?;
+            (Some(ms), Some(tiers))
+        } else {
+            (None, None)
+        };
+
         let used_vram = cuda.peak_allocated_bytes();
 
         eprintln!(
@@ -554,6 +658,8 @@ impl Qwen35Model {
             attn_k_caches,
             attn_v_caches,
             scratch,
+            moe_scratch,
+            moe_tiers,
             kv_pos: 0,
             max_seq,
             peak_vram_bytes: used_vram,
@@ -703,6 +809,33 @@ impl Qwen35Model {
         }
     }
 
+    /// Dense SwiGLU FFN: `x += down(silu(gate(x_norm)) * up(x_norm))`.
+    #[allow(clippy::too_many_arguments)]
+    fn swiglu_ffn(
+        gguf: &GgufFile,
+        cuda: &CudaContext,
+        kernels: &GpuKernels,
+        cpu_pool: &CpuPool,
+        scratch: &mut Qwen35Scratch,
+        gate: &LinearWeight,
+        up: &LinearWeight,
+        down: &LinearWeight,
+        ffn_dim: usize,
+        batch: usize,
+        stats: &mut RunStats,
+    ) -> Result<(), String> {
+        let stream = cuda.compute_stream;
+        Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, gate, scratch.x_norm.ptr, scratch.x_q8.ptr, scratch.ffn_gate.ptr, batch, false, stats)?;
+        Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, up, scratch.x_norm.ptr, scratch.x_q8.ptr, scratch.ffn_up.ptr, batch, false, stats)?;
+        if down.needs_f32_input() {
+            kernels.swiglu(cuda, scratch.ffn_gate.ptr, scratch.ffn_up.ptr, (batch * ffn_dim) as i32, stream)?;
+            Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, down, scratch.ffn_gate.ptr, 0, scratch.x.ptr, batch, true, stats)
+        } else {
+            kernels.swiglu_and_q8_1(cuda, scratch.ffn_gate.ptr, scratch.ffn_up.ptr, scratch.ffn_mid_q8.ptr, ffn_dim as i32, batch as i32, stream)?;
+            Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, down, 0, scratch.ffn_mid_q8.ptr, scratch.x.ptr, batch, true, stats)
+        }
+    }
+
     pub fn forward_tokens(&mut self, tokens: &[u32], stats: &mut RunStats) -> Result<(), String> {
         let batch = tokens.len();
         if batch == 0 || batch > self.scratch.max_batch {
@@ -728,6 +861,8 @@ impl Qwen35Model {
             attn_k_caches,
             attn_v_caches,
             scratch,
+            moe_scratch,
+            moe_tiers,
             kv_pos,
             max_seq,
             peak_vram_bytes,
@@ -969,22 +1104,55 @@ impl Qwen35Model {
                 stream,
             )?;
 
-            Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, &l.ffn_gate, scratch.x_norm.ptr, scratch.x_q8.ptr, scratch.ffn_gate.ptr, batch, false, stats)?;
-            Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, &l.ffn_up, scratch.x_norm.ptr, scratch.x_q8.ptr, scratch.ffn_up.ptr, batch, false, stats)?;
-            if l.ffn_down.needs_f32_input() {
-                kernels.swiglu(cuda, scratch.ffn_gate.ptr, scratch.ffn_up.ptr, (batch * cfg.ffn_dim) as i32, stream)?;
-                Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, &l.ffn_down, scratch.ffn_gate.ptr, 0, scratch.x.ptr, batch, true, stats)?;
-            } else {
-                kernels.swiglu_and_q8_1(
-                    cuda,
-                    scratch.ffn_gate.ptr,
-                    scratch.ffn_up.ptr,
-                    scratch.ffn_mid_q8.ptr,
-                    cfg.ffn_dim as i32,
-                    b_i32,
-                    stream,
-                )?;
-                Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, &l.ffn_down, 0, scratch.ffn_mid_q8.ptr, scratch.x.ptr, batch, true, stats)?;
+            match &l.ffn {
+                Qwen35Ffn::Dense { gate, up, down } => {
+                    Self::swiglu_ffn(gguf, cuda, kernels, cpu_pool, scratch, gate, up, down, cfg.ffn_dim, batch, stats)?;
+                }
+                Qwen35Ffn::Moe { router, shexp_gate_inp, shexp_gate, shexp_up, shexp_down, experts } => {
+                    let ms = moe_scratch.as_mut().ok_or("qwen35moe scratch missing")?;
+                    let tiers = moe_tiers.as_mut().ok_or("qwen35moe expert tiers missing")?;
+                    let (n_exp, n_used, effn) = (cfg.n_experts, cfg.n_experts_used, cfg.expert_ffn_dim);
+
+                    // Router logits and the shared-expert gate logit, copied to the host.
+                    Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, router, scratch.x_norm.ptr, scratch.x_q8.ptr, ms.router_out.ptr, batch, false, stats)?;
+                    Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, shexp_gate_inp, scratch.x_norm.ptr, scratch.x_q8.ptr, ms.sg_out.ptr, batch, false, stats)?;
+                    cuda.d2h_async(ms.h_router.ptr, ms.router_out.ptr, batch * n_exp * 4, stream)?;
+                    cuda.d2h_async(ms.h_sg.ptr, ms.sg_out.ptr, batch * 4, stream)?;
+
+                    // Shared expert into moe_tmp (not the residual: it is scaled per token below).
+                    Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, shexp_gate, scratch.x_norm.ptr, scratch.x_q8.ptr, scratch.ffn_gate.ptr, batch, false, stats)?;
+                    Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, shexp_up, scratch.x_norm.ptr, scratch.x_q8.ptr, scratch.ffn_up.ptr, batch, false, stats)?;
+                    if shexp_down.needs_f32_input() {
+                        kernels.swiglu(cuda, scratch.ffn_gate.ptr, scratch.ffn_up.ptr, (batch * cfg.ffn_dim) as i32, stream)?;
+                        Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, shexp_down, scratch.ffn_gate.ptr, 0, ms.moe_tmp.ptr, batch, false, stats)?;
+                    } else {
+                        kernels.swiglu_and_q8_1(cuda, scratch.ffn_gate.ptr, scratch.ffn_up.ptr, scratch.ffn_mid_q8.ptr, cfg.ffn_dim as i32, b_i32, stream)?;
+                        Self::run_linear_parts(gguf, cuda, kernels, cpu_pool, scratch, shexp_down, 0, scratch.ffn_mid_q8.ptr, ms.moe_tmp.ptr, batch, false, stats)?;
+                    }
+                    cuda.sync_stream(stream)?;
+
+                    let sg = ms.h_sg.as_f32_slice();
+                    for bi in 0..batch {
+                        let w = sigmoid(sg[bi]);
+                        kernels.vec_axpy(cuda, scratch.x.ptr + (bi * dim * 4) as u64, ms.moe_tmp.ptr + (bi * dim * 4) as u64, w, dim as i32, stream)?;
+                    }
+
+                    let r_logits = ms.h_router.as_f32_slice();
+                    let mut by_exp: BTreeMap<usize, Vec<(usize, f32)>> = BTreeMap::new();
+                    for bi in 0..batch {
+                        for (e, w) in qwen35moe_route_topk(&r_logits[bi * n_exp..(bi + 1) * n_exp], n_used) {
+                            by_exp.entry(e).or_default().push((bi, w));
+                        }
+                    }
+                    let loc_of = |layer: u16, expert: u16| match &layers[layer as usize].ffn {
+                        Qwen35Ffn::Moe { experts, .. } => experts.locs[expert as usize],
+                        Qwen35Ffn::Dense { .. } => unreachable!("expert cache holds only MoE layers"),
+                    };
+                    run_routed_experts(
+                        cuda, kernels, cpu_pool, tiers, ms, scratch.x.ptr, scratch.x_norm.ptr, scratch.x_q8.ptr,
+                        experts, &loc_of, by_exp, il, batch, dim, effn, n_exp, stats,
+                    )?;
+                }
             }
         }
 
@@ -1150,9 +1318,20 @@ impl Drop for Qwen35Model {
                     k_norm.free_with(&self.cuda);
                 }
             }
-            l.ffn_gate.free_with(&self.cuda);
-            l.ffn_up.free_with(&self.cuda);
-            l.ffn_down.free_with(&self.cuda);
+            match &mut l.ffn {
+                Qwen35Ffn::Dense { gate, up, down } => {
+                    gate.free_with(&self.cuda);
+                    up.free_with(&self.cuda);
+                    down.free_with(&self.cuda);
+                }
+                Qwen35Ffn::Moe { router, shexp_gate_inp, shexp_gate, shexp_up, shexp_down, .. } => {
+                    router.free_with(&self.cuda);
+                    shexp_gate_inp.free_with(&self.cuda);
+                    shexp_gate.free_with(&self.cuda);
+                    shexp_up.free_with(&self.cuda);
+                    shexp_down.free_with(&self.cuda);
+                }
+            }
         }
         for st in &mut self.gdn_states {
             st.s_state.free_with(&self.cuda);
@@ -1180,5 +1359,8 @@ impl Drop for Qwen35Model {
         self.scratch.ffn_mid_q8.free_with(&self.cuda);
         self.scratch.logits.free_with(&self.cuda);
         self.scratch.h_logits.free_with(&self.cuda);
+        if let Some(ms) = self.moe_scratch.as_mut() {
+            ms.free_with(&self.cuda);
+        }
     }
 }

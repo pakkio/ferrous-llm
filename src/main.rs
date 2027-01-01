@@ -11,6 +11,7 @@ mod model;
 mod profiler;
 mod quant;
 mod qwen35;
+mod qwen35_moe;
 mod qwen4;
 mod sampler;
 mod spec;
@@ -605,7 +606,7 @@ fn run_main() -> Result<(), String> {
     }
 
     // Detect Qwen3.5 / Qwen3.8 Hybrid-Dense (`qwen35`) architecture early and dispatch to Qwen35Model!
-    if peek_arch == "qwen35" {
+    if peek_arch == "qwen35" || peek_arch == "qwen35moe" {
         let t_opts = LoadOptions {
             max_ctx: cli.ctx,
             vram_budget_mb: cli.vram_mb,
